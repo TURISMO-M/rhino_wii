@@ -1,0 +1,5 @@
+{
+  "name": "rhino_wii",
+  "description": "Web port of the rhino_wii 3D Wii driving demo with chase camera, car physics, and pause menu.",
+  "requestFramePermissions": []
+}
