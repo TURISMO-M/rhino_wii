@@ -1,59 +1,128 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import {
+  BlockType,
+  BLOCK_DEFS,
+  HOTBAR_BLOCKS,
+  createBlockAtlasTexture,
+} from './voxel/blocks';
+import {
+  WORLD_X,
+  WORLD_Z,
+  VoxelWorld,
+  buildWorldGeometry,
+  generateVoxelWorld,
+  getBlock,
+  inBounds,
+  playerCollides,
+  raycastVoxel,
+  setBlock,
+} from './voxel/world';
+import {
+  createCloudLayer,
+  createHeldBlockRig,
+  createVoxelSun,
+  playBlockSound,
+} from './voxel/environment';
 
-interface CarState {
+interface PlayerState {
   x: number;
+  y: number;
   z: number;
-  angle: number; // degrees, matching carAngle in source/main.cpp
-  speed: number;
+  velY: number;
+  yaw: number;
+  pitch: number;
+  grounded: boolean;
 }
 
 interface InputState {
-  accelerate: boolean; // WPAD_BUTTON_2
-  brake: boolean;      // WPAD_BUTTON_1
-  left: boolean;       // WPAD_BUTTON_LEFT
-  right: boolean;      // WPAD_BUTTON_RIGHT
+  forward: boolean;
+  backward: boolean;
+  left: boolean;
+  right: boolean;
+  lookLeft: boolean;
+  lookRight: boolean;
+  lookUp: boolean;
+  lookDown: boolean;
+  jump: boolean;
 }
 
-const PAUSE_OPTIONS = ['Resume', 'Reset Car'] as const;
+const PAUSE_OPTIONS = ['Resume', 'Reset World'] as const;
 
 export default function App() {
   const mountRef = useRef<HTMLDivElement | null>(null);
 
-  const carRef = useRef<CarState>({
-    x: 0,
-    z: 0,
-    angle: 0,
-    speed: 0,
+  const worldRef = useRef<VoxelWorld | null>(null);
+  const worldMeshRef = useRef<THREE.Mesh | null>(null);
+  const rebuildWorldMeshRef = useRef<() => void>(() => {});
+  const updateHeldBlockRef = useRef<(b: Exclude<BlockType, BlockType.Air>) => void>(() => {});
+  const swingTimerRef = useRef(0);
+
+  const playerRef = useRef<PlayerState>({
+    x: 15.5,
+    y: 7.0,
+    z: 15.5,
+    velY: 0,
+    yaw: 0.6,
+    pitch: -0.18,
+    grounded: false,
   });
 
   const inputRef = useRef<InputState>({
-    accelerate: false,
-    brake: false,
+    forward: false,
+    backward: false,
     left: false,
     right: false,
+    lookLeft: false,
+    lookRight: false,
+    lookUp: false,
+    lookDown: false,
+    jump: false,
   });
+
+  const [selectedBlock, setSelectedBlock] = useState<Exclude<BlockType, BlockType.Air>>(BlockType.Grass);
+  const selectedBlockRef = useRef(selectedBlock);
+  useEffect(() => {
+    selectedBlockRef.current = selectedBlock;
+    updateHeldBlockRef.current(selectedBlock);
+  }, [selectedBlock]);
 
   const [isPaused, setIsPaused] = useState(false);
   const [pauseSelection, setPauseSelection] = useState(0);
-  const [hud, setHud] = useState<CarState>({ x: 0, z: 0, angle: 0, speed: 0 });
+  const [isPointerLocked, setIsPointerLocked] = useState(false);
+  const [controlsCollapsed, setControlsCollapsed] = useState(false);
+  const [hud, setHud] = useState({ x: 15, y: 7, z: 15, target: '' });
 
   const isPausedRef = useRef(isPaused);
   const pauseSelectionRef = useRef(pauseSelection);
 
   useEffect(() => {
     isPausedRef.current = isPaused;
+    if (isPaused && document.pointerLockElement) {
+      document.exitPointerLock?.();
+    }
   }, [isPaused]);
 
   useEffect(() => {
     pauseSelectionRef.current = pauseSelection;
   }, [pauseSelection]);
 
-  const resetCar = useCallback(() => {
-    carRef.current = { x: 0, z: 0, angle: 0, speed: 0 };
+  const resetWorld = useCallback(() => {
+    const generated = generateVoxelWorld();
+    worldRef.current = generated.world;
+    playerRef.current = {
+      x: generated.spawnX,
+      y: generated.spawnY,
+      z: generated.spawnZ,
+      velY: 0,
+      yaw: 0.6,
+      pitch: -0.18,
+      grounded: false,
+    };
+    rebuildWorldMeshRef.current();
     setIsPaused(false);
     setPauseSelection(0);
-    setHud({ x: 0, z: 0, angle: 0, speed: 0 });
   }, []);
 
   const confirmPauseOption = useCallback(
@@ -61,20 +130,52 @@ export default function App() {
       if (index === 0) {
         setIsPaused(false);
       } else {
-        resetCar();
+        resetWorld();
       }
     },
-    [resetCar]
+    [resetWorld]
   );
 
-  // Keyboard & Wii Remote equivalent input bindings
+  const performBlockAction = useCallback((action: 'break' | 'place') => {
+    const world = worldRef.current;
+    if (!world || isPausedRef.current) return;
+
+    const p = playerRef.current;
+    const cp = Math.cos(p.pitch);
+    const dirX = Math.sin(p.yaw) * cp;
+    const dirY = Math.sin(p.pitch);
+    const dirZ = -Math.cos(p.yaw) * cp;
+
+    const hit = raycastVoxel(world, p.x, p.y + 1.52, p.z, dirX, dirY, dirZ, 6.0);
+    if (!hit) return;
+
+    swingTimerRef.current = 0.22;
+
+    if (action === 'break') {
+      if (hit.hitY <= 0) return; // Protect bedrock layer
+      setBlock(world, hit.hitX, hit.hitY, hit.hitZ, BlockType.Air);
+      rebuildWorldMeshRef.current();
+      playBlockSound('break');
+    } else {
+      if (!inBounds(hit.placeX, hit.placeY, hit.placeZ)) return;
+      if (getBlock(world, hit.placeX, hit.placeY, hit.placeZ) !== BlockType.Air) return;
+      setBlock(world, hit.placeX, hit.placeY, hit.placeZ, selectedBlockRef.current);
+      if (playerCollides(world, p.x, p.y, p.z)) {
+        setBlock(world, hit.placeX, hit.placeY, hit.placeZ, BlockType.Air);
+        return;
+      }
+      rebuildWorldMeshRef.current();
+      playBlockSound('place');
+    }
+  }, []);
+
+  // Keyboard & hotbar input bindings
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.repeat && (e.key === 'Escape' || e.key === 'p' || e.key === 'P' || e.key === '+')) {
         return;
       }
 
-      // Toggle pause: '+' (WPAD_BUTTON_PLUS), P, or Escape
       if (e.key === 'Escape' || e.key === 'p' || e.key === 'P' || e.key === '+' || e.key === '=') {
         e.preventDefault();
         setIsPaused((prev) => {
@@ -82,6 +183,11 @@ export default function App() {
           if (next) setPauseSelection(0);
           return next;
         });
+        return;
+      }
+
+      if (e.key === 'h' || e.key === 'H') {
+        setControlsCollapsed((prev) => !prev);
         return;
       }
 
@@ -96,140 +202,333 @@ export default function App() {
           confirmPauseOption(pauseSelectionRef.current);
           return;
         }
+        return;
+      }
+
+      if (e.key >= '1' && e.key <= '7') {
+        const idx = Number(e.key) - 1;
+        if (HOTBAR_BLOCKS[idx] !== undefined) {
+          setSelectedBlock(HOTBAR_BLOCKS[idx]);
+        }
+        return;
       }
 
       switch (e.key) {
-        case 'ArrowUp':
         case 'w':
         case 'W':
-        case '2':
-          inputRef.current.accelerate = true;
+          inputRef.current.forward = true;
           break;
-        case 'ArrowDown':
         case 's':
         case 'S':
-        case '1':
-          inputRef.current.brake = true;
+          inputRef.current.backward = true;
           break;
-        case 'ArrowLeft':
         case 'a':
         case 'A':
           inputRef.current.left = true;
           break;
-        case 'ArrowRight':
         case 'd':
         case 'D':
           inputRef.current.right = true;
+          break;
+        case 'ArrowLeft':
+          e.preventDefault();
+          inputRef.current.lookLeft = true;
+          break;
+        case 'ArrowRight':
+          e.preventDefault();
+          inputRef.current.lookRight = true;
+          break;
+        case 'ArrowUp':
+          e.preventDefault();
+          inputRef.current.lookUp = true;
+          break;
+        case 'ArrowDown':
+          e.preventDefault();
+          inputRef.current.lookDown = true;
+          break;
+        case ' ':
+          e.preventDefault();
+          inputRef.current.jump = true;
+          break;
+        case 'q':
+        case 'Q':
+          performBlockAction('break');
+          break;
+        case 'e':
+        case 'E':
+          performBlockAction('place');
           break;
       }
     };
 
     const onKeyUp = (e: KeyboardEvent) => {
       switch (e.key) {
-        case 'ArrowUp':
         case 'w':
         case 'W':
-        case '2':
-          inputRef.current.accelerate = false;
+          inputRef.current.forward = false;
           break;
-        case 'ArrowDown':
         case 's':
         case 'S':
-        case '1':
-          inputRef.current.brake = false;
+          inputRef.current.backward = false;
           break;
-        case 'ArrowLeft':
         case 'a':
         case 'A':
           inputRef.current.left = false;
           break;
-        case 'ArrowRight':
         case 'd':
         case 'D':
           inputRef.current.right = false;
           break;
+        case 'ArrowLeft':
+          inputRef.current.lookLeft = false;
+          break;
+        case 'ArrowRight':
+          inputRef.current.lookRight = false;
+          break;
+        case 'ArrowUp':
+          inputRef.current.lookUp = false;
+          break;
+        case 'ArrowDown':
+          inputRef.current.lookDown = false;
+          break;
+        case ' ':
+          inputRef.current.jump = false;
+          break;
       }
+    };
+
+    const onWheel = (e: WheelEvent) => {
+      if (isPausedRef.current) return;
+      const curIdx = HOTBAR_BLOCKS.indexOf(selectedBlockRef.current);
+      const step = e.deltaY > 0 ? 1 : -1;
+      const nextIdx = (curIdx + step + HOTBAR_BLOCKS.length) % HOTBAR_BLOCKS.length;
+      setSelectedBlock(HOTBAR_BLOCKS[nextIdx]);
     };
 
     const onBlur = () => {
       inputRef.current = {
-        accelerate: false,
-        brake: false,
+        forward: false,
+        backward: false,
         left: false,
         right: false,
+        lookLeft: false,
+        lookRight: false,
+        lookUp: false,
+        lookDown: false,
+        jump: false,
       };
     };
 
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('wheel', onWheel, { passive: true });
     window.addEventListener('blur', onBlur);
     return () => {
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('wheel', onWheel);
       window.removeEventListener('blur', onBlur);
     };
-  }, [confirmPauseOption]);
+  }, [confirmPauseOption, performBlockAction]);
 
-  // Three.js scene replicating source/main.cpp GX pipeline
+  // Main Three.js Scene & Voxel Game Loop
   useEffect(() => {
     const container = mountRef.current;
     if (!container) return;
 
-    const scene = new THREE.Scene();
-    // GXColor background = { 135, 206, 235, 255 } (Sky Blue)
-    scene.background = new THREE.Color('rgb(135, 206, 235)');
+    const isSoftwareGl = (() => {
+      const gl = document.createElement('canvas').getContext('webgl2');
+      if (!gl) return true;
+      const ext = gl.getExtension('WEBGL_debug_renderer_info');
+      const param = ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER;
+      const gpu = String(gl.getParameter(param));
+      gl.getExtension('WEBGL_lose_context')?.loseContext();
+      return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
+    })();
 
-    // guPerspective(perspective, 60.0f, w / h, 0.1f, 300.0f)
-    const camera = new THREE.PerspectiveCamera(
-      60,
-      container.clientWidth / Math.max(container.clientHeight, 1),
-      0.1,
-      300
-    );
-
-    const renderer = new THREE.WebGLRenderer({ antialias: true });
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    const renderer = new THREE.WebGLRenderer({
+      antialias: !isSoftwareGl,
+      powerPreference: 'high-performance',
+    });
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.05;
+    renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
     renderer.setSize(container.clientWidth, container.clientHeight);
+    renderer.shadowMap.enabled = !isSoftwareGl;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     container.appendChild(renderer.domElement);
 
-    // Subtle lighting + ambient so 3D faces are distinguishable while preserving exact colors
-    const ambientLight = new THREE.AmbientLight(0xffffff, 0.78);
-    scene.add(ambientLight);
-    const dirLight = new THREE.DirectionalLight(0xffffff, 0.45);
-    dirLight.position.set(30, 60, 40);
-    scene.add(dirLight);
+    const scene = new THREE.Scene();
+    const skyColor = new THREE.Color(0x87ceeb);
+    scene.background = skyColor;
+    scene.fog = new THREE.Fog(0x87ceeb, 26, 72);
 
-    // drawTrackPlane(): -200..200 at y = -0.1, rgb(40, 140, 40)
-    const planeGeo = new THREE.PlaneGeometry(400, 400);
-    const planeMat = new THREE.MeshLambertMaterial({
-      color: new THREE.Color('rgb(40, 140, 40)'),
-      side: THREE.DoubleSide,
-    });
-    const ground = new THREE.Mesh(planeGeo, planeMat);
-    ground.rotation.x = -Math.PI / 2;
-    ground.position.y = -0.1;
-    scene.add(ground);
+    const pmremGenerator = new THREE.PMREMGenerator(renderer);
+    scene.environment = pmremGenerator.fromScene(new RoomEnvironment(), 0.04).texture;
+    pmremGenerator.dispose();
 
-    // Subtle grid lines over the 400x400 track plane so movement speed is perceptible
-    const gridHelper = new THREE.GridHelper(400, 40, 0x1e6b1e, 0x247824);
-    gridHelper.position.y = -0.09;
-    scene.add(gridHelper);
-
-    // drawCube(carX, 1.0f, carZ, 1.2f, 0.6f, 2.0f, 220, 30, 30)
-    // Half-extents (1.2, 0.6, 2.0) => full size (2.4, 1.2, 4.0)
-    const carGeo = new THREE.BoxGeometry(2.4, 1.2, 4.0);
-    const carMat = new THREE.MeshLambertMaterial({
-      color: new THREE.Color('rgb(220, 30, 30)'),
-    });
-    const carMesh = new THREE.Mesh(carGeo, carMat);
-    carMesh.position.set(0, 1.0, 0);
-
-    const carEdges = new THREE.LineSegments(
-      new THREE.EdgesGeometry(carGeo),
-      new THREE.LineBasicMaterial({ color: 0x7a0c0c })
+    const camera = new THREE.PerspectiveCamera(
+      68,
+      container.clientWidth / Math.max(container.clientHeight, 1),
+      0.1,
+      140
     );
-    carMesh.add(carEdges);
-    scene.add(carMesh);
+    scene.add(camera);
+
+    // Warm/cool outdoor daylight rig
+    const hemiLight = new THREE.HemisphereLight(0xcbeaff, 0x5c4738, 0.72);
+    scene.add(hemiLight);
+
+    const sunLight = new THREE.DirectionalLight(0xfff5d6, 1.35);
+    sunLight.position.set(36, 48, 20);
+    sunLight.castShadow = !isSoftwareGl;
+    sunLight.shadow.mapSize.set(1024, 1024);
+    sunLight.shadow.camera.near = 2;
+    sunLight.shadow.camera.far = 110;
+    sunLight.shadow.camera.left = -28;
+    sunLight.shadow.camera.right = 28;
+    sunLight.shadow.camera.top = 28;
+    sunLight.shadow.camera.bottom = -28;
+    sunLight.shadow.bias = -0.0008;
+    sunLight.shadow.normalBias = 0.02;
+    scene.add(sunLight);
+
+    // Distant bedrock horizon skirt so outdoor terrain never floats in an abrupt box void
+    const horizonGeo = new THREE.PlaneGeometry(240, 240);
+    const horizonMat = new THREE.MeshStandardMaterial({
+      color: 0x4b8f3b,
+      roughness: 0.95,
+      metalness: 0.0,
+    });
+    const horizon = new THREE.Mesh(horizonGeo, horizonMat);
+    horizon.rotation.x = -Math.PI / 2;
+    horizon.position.set(WORLD_X / 2, 0.02, WORLD_Z / 2);
+    horizon.receiveShadow = true;
+    scene.add(horizon);
+
+    const atlasTexture = createBlockAtlasTexture(renderer.capabilities.getMaxAnisotropy());
+    const worldMaterial = new THREE.MeshStandardMaterial({
+      map: atlasTexture,
+      vertexColors: true,
+      roughness: 0.88,
+      metalness: 0.04,
+    });
+
+    const generated = generateVoxelWorld();
+    worldRef.current = generated.world;
+    playerRef.current = {
+      x: generated.spawnX,
+      y: generated.spawnY,
+      z: generated.spawnZ,
+      velY: 0,
+      yaw: 0.6,
+      pitch: -0.18,
+      grounded: false,
+    };
+
+    const worldMesh = new THREE.Mesh(buildWorldGeometry(generated.world), worldMaterial);
+    worldMesh.castShadow = true;
+    worldMesh.receiveShadow = true;
+    scene.add(worldMesh);
+    worldMeshRef.current = worldMesh;
+
+    rebuildWorldMeshRef.current = () => {
+      if (!worldRef.current || !worldMeshRef.current) return;
+      const oldGeo = worldMeshRef.current.geometry;
+      worldMeshRef.current.geometry = buildWorldGeometry(worldRef.current);
+      oldGeo.dispose();
+    };
+
+    // Target wireframe highlight box
+    const highlightGeo = new THREE.EdgesGeometry(new THREE.BoxGeometry(1.008, 1.008, 1.008));
+    const highlightMat = new THREE.LineBasicMaterial({ color: 0x0f172a });
+    const highlightBox = new THREE.LineSegments(highlightGeo, highlightMat);
+    highlightBox.visible = false;
+    scene.add(highlightBox);
+
+    // Sky clouds & sun
+    const clouds = createCloudLayer();
+    scene.add(clouds);
+    const sun = createVoxelSun();
+    scene.add(sun);
+
+    // First-person held block & arm attached to camera
+    const heldRig = createHeldBlockRig(atlasTexture);
+    camera.add(heldRig.group);
+    updateHeldBlockRef.current = heldRig.updateBlock;
+    heldRig.updateBlock(selectedBlockRef.current);
+
+    if (!isSoftwareGl) {
+      renderer.compile(scene, camera);
+    }
+
+    // Mouse look (Pointer Lock + click-drag fallback) & left/right click block edit
+    const canvas = renderer.domElement;
+    let isDragging = false;
+    let movedDuringDrag = false;
+    let lastMouseX = 0;
+    let lastMouseY = 0;
+
+    const onPointerLockChange = () => {
+      setIsPointerLocked(document.pointerLockElement === canvas);
+    };
+
+    const onMouseDown = (e: MouseEvent) => {
+      if (isPausedRef.current) return;
+      if (document.pointerLockElement === canvas) {
+        if (e.button === 0) performBlockAction(e.shiftKey ? 'place' : 'break');
+        else if (e.button === 2) performBlockAction('place');
+        return;
+      }
+      isDragging = true;
+      movedDuringDrag = false;
+      lastMouseX = e.clientX;
+      lastMouseY = e.clientY;
+    };
+
+    const onMouseMove = (e: MouseEvent) => {
+      if (isPausedRef.current) return;
+      const p = playerRef.current;
+      if (document.pointerLockElement === canvas) {
+        p.yaw += e.movementX * 0.0024;
+        p.pitch = THREE.MathUtils.clamp(p.pitch - e.movementY * 0.0024, -1.42, 1.42);
+      } else if (isDragging) {
+        const dx = e.clientX - lastMouseX;
+        const dy = e.clientY - lastMouseY;
+        if (Math.abs(dx) > 2 || Math.abs(dy) > 2) movedDuringDrag = true;
+        lastMouseX = e.clientX;
+        lastMouseY = e.clientY;
+        p.yaw += dx * 0.0045;
+        p.pitch = THREE.MathUtils.clamp(p.pitch - dy * 0.0045, -1.42, 1.42);
+      }
+    };
+
+    const onMouseUp = (e: MouseEvent) => {
+      if (isPausedRef.current) {
+        isDragging = false;
+        return;
+      }
+      if (document.pointerLockElement !== canvas && isDragging && !movedDuringDrag) {
+        if (e.button === 0) {
+          performBlockAction(e.shiftKey ? 'place' : 'break');
+          canvas.requestPointerLock?.();
+        } else if (e.button === 2) {
+          performBlockAction('place');
+        }
+      }
+      isDragging = false;
+    };
+
+    const onContextMenu = (e: MouseEvent) => {
+      e.preventDefault();
+    };
+
+    document.addEventListener('pointerlockchange', onPointerLockChange);
+    canvas.addEventListener('mousedown', onMouseDown);
+    window.addEventListener('mousemove', onMouseMove);
+    window.addEventListener('mouseup', onMouseUp);
+    canvas.addEventListener('contextmenu', onContextMenu);
 
     const onResize = () => {
       if (!container) return;
@@ -241,129 +540,219 @@ export default function App() {
     };
     window.addEventListener('resize', onResize);
 
-    // Fixed 60Hz timestep matching Wii VIDEO_WaitVSync loop
-    const STEP_MS = 1000 / 60;
-    let lastTime = performance.now();
-    let accumulator = 0;
+    const clock = new THREE.Clock();
+    const _lookTarget = new THREE.Vector3();
+    let frameId = 0;
     let hudTick = 0;
-    let animId = 0;
+    let walkBob = 0;
 
-    const updatePhysicsStep = () => {
-      if (isPausedRef.current) return;
+    function afterDraw(cb: () => void) {
+      const gl = renderer.getContext() as WebGL2RenderingContext;
+      if (!gl.fenceSync) {
+        frameId = window.setTimeout(cb, 80);
+        return;
+      }
+      const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+      gl.flush();
+      const poll = () => {
+        const state = sync && gl.getSyncParameter(sync, gl.SYNC_STATUS);
+        if (state === gl.UNSIGNALED) {
+          frameId = window.setTimeout(poll, 5);
+        } else {
+          if (sync) gl.deleteSync(sync);
+          frameId = window.setTimeout(cb, 80);
+        }
+      };
+      frameId = window.setTimeout(poll, 5);
+    }
 
-      const car = carRef.current;
+    const stepPhysics = (dt: number) => {
+      const world = worldRef.current;
+      if (!world || isPausedRef.current) return;
+
+      const p = playerRef.current;
       const input = inputRef.current;
 
-      if (input.accelerate) {
-        car.speed += 0.02;
-        if (car.speed > 1.2) car.speed = 1.2;
-      } else if (input.brake) {
-        car.speed -= 0.015;
-        if (car.speed < -0.4) car.speed = -0.4;
+      const rotSpeed = 2.1 * dt;
+      if (input.lookLeft) p.yaw -= rotSpeed;
+      if (input.lookRight) p.yaw += rotSpeed;
+      if (input.lookUp) p.pitch = Math.min(1.42, p.pitch + rotSpeed * 0.8);
+      if (input.lookDown) p.pitch = Math.max(-1.42, p.pitch - rotSpeed * 0.8);
+
+      const moveForward = (input.forward ? 1 : 0) - (input.backward ? 1 : 0);
+      const moveStrafe = (input.right ? 1 : 0) - (input.left ? 1 : 0);
+
+      const fwdX = Math.sin(p.yaw);
+      const fwdZ = -Math.cos(p.yaw);
+      const rightX = Math.cos(p.yaw);
+      const rightZ = Math.sin(p.yaw);
+
+      let mx = fwdX * moveForward + rightX * moveStrafe;
+      let mz = fwdZ * moveForward + rightZ * moveStrafe;
+      const len = Math.hypot(mx, mz);
+      if (len > 0.001) {
+        const speed = 5.4 * dt;
+        mx = (mx / len) * speed;
+        mz = (mz / len) * speed;
+        walkBob += dt * 10;
+
+        if (!playerCollides(world, p.x + mx, p.y, p.z)) {
+          p.x += mx;
+        }
+        if (!playerCollides(world, p.x, p.y, p.z + mz)) {
+          p.z += mz;
+        }
+      }
+
+      if (input.jump && p.grounded) {
+        p.velY = 8.4;
+        p.grounded = false;
+      }
+
+      p.velY = Math.max(-22, p.velY - 24 * dt);
+      const dy = p.velY * dt;
+
+      if (!playerCollides(world, p.x, p.y + dy, p.z)) {
+        p.y += dy;
+        p.grounded = false;
       } else {
-        car.speed *= 0.95;
-        if (Math.abs(car.speed) < 0.0005) car.speed = 0;
+        if (dy < 0) p.grounded = true;
+        p.velY = 0;
       }
 
-      if (input.left) {
-        car.angle += 2.5;
+      if (swingTimerRef.current > 0) {
+        swingTimerRef.current = Math.max(0, swingTimerRef.current - dt);
       }
-      if (input.right) {
-        car.angle -= 2.5;
-      }
-
-      const rad = car.angle * (Math.PI / 180);
-      car.x += Math.sin(rad) * car.speed;
-      car.z += Math.cos(rad) * car.speed;
-
-      // Clamp to ground plane bounds (-200..200)
-      car.x = Math.max(-198, Math.min(198, car.x));
-      car.z = Math.max(-198, Math.min(198, car.z));
     };
 
-    const animate = (now: number) => {
-      animId = requestAnimationFrame(animate);
+    const tick = () => {
+      const dt = Math.min(clock.getDelta(), 0.05);
+      stepPhysics(dt);
 
-      const delta = Math.min(now - lastTime, 100);
-      lastTime = now;
-      accumulator += delta;
+      // Gentle cloud drift
+      clouds.children.forEach((c, idx) => {
+        c.position.x += dt * (0.45 + idx * 0.06);
+        if (c.position.x > 46) c.position.x = -14;
+      });
 
-      while (accumulator >= STEP_MS) {
-        updatePhysicsStep();
-        accumulator -= STEP_MS;
-      }
+      const p = playerRef.current;
+      const cp = Math.cos(p.pitch);
+      const dirX = Math.sin(p.yaw) * cp;
+      const dirY = Math.sin(p.pitch);
+      const dirZ = -Math.cos(p.yaw) * cp;
 
-      const car = carRef.current;
-      const rad = car.angle * (Math.PI / 180);
+      camera.position.set(p.x, p.y + 1.52, p.z);
+      _lookTarget.set(p.x + dirX, p.y + 1.52 + dirY, p.z + dirZ);
+      camera.lookAt(_lookTarget);
 
-      carMesh.position.set(car.x, 1.0, car.z);
-      carMesh.rotation.y = rad;
-
-      // Chase camera matching guLookAt in source/main.cpp
-      camera.position.set(
-        car.x - Math.sin(rad) * 12.0,
-        5.0,
-        car.z - Math.cos(rad) * 12.0
+      // Animate held block swing & walk bob
+      const swingProgress = swingTimerRef.current / 0.22;
+      const swingOffset = Math.sin(swingProgress * Math.PI) * 0.22;
+      heldRig.group.position.set(
+        Math.cos(walkBob) * 0.012,
+        Math.abs(Math.sin(walkBob)) * -0.015 - swingOffset * 0.25,
+        -swingOffset * 0.35
       );
-      camera.lookAt(car.x, 1.0, car.z);
+      heldRig.group.rotation.x = -swingOffset * 1.4;
+
+      // Update target outline box
+      let targetLabel = '';
+      if (worldRef.current) {
+        const hit = raycastVoxel(worldRef.current, p.x, p.y + 1.52, p.z, dirX, dirY, dirZ, 6.0);
+        if (hit) {
+          highlightBox.visible = true;
+          highlightBox.position.set(hit.hitX + 0.5, hit.hitY + 0.5, hit.hitZ + 0.5);
+          const b = getBlock(worldRef.current, hit.hitX, hit.hitY, hit.hitZ);
+          if (b !== BlockType.Air) {
+            targetLabel = BLOCK_DEFS[b].name;
+          }
+        } else {
+          highlightBox.visible = false;
+        }
+      }
 
       renderer.render(scene, camera);
 
       hudTick++;
-      if (hudTick % 4 === 0) {
-        setHud({ ...car });
+      if (hudTick % 6 === 0) {
+        setHud({
+          x: Math.floor(p.x),
+          y: Math.floor(p.y),
+          z: Math.floor(p.z),
+          target: targetLabel,
+        });
+      }
+
+      if (isSoftwareGl) {
+        afterDraw(tick);
+      } else {
+        frameId = requestAnimationFrame(tick);
       }
     };
 
-    animId = requestAnimationFrame(animate);
+    if (isSoftwareGl) {
+      afterDraw(tick);
+    } else {
+      frameId = requestAnimationFrame(tick);
+    }
 
     return () => {
-      cancelAnimationFrame(animId);
+      cancelAnimationFrame(frameId);
+      clearTimeout(frameId);
+      document.removeEventListener('pointerlockchange', onPointerLockChange);
+      canvas.removeEventListener('mousedown', onMouseDown);
+      window.removeEventListener('mousemove', onMouseMove);
+      window.removeEventListener('mouseup', onMouseUp);
+      canvas.removeEventListener('contextmenu', onContextMenu);
       window.removeEventListener('resize', onResize);
-      planeGeo.dispose();
-      planeMat.dispose();
-      carGeo.dispose();
-      carMat.dispose();
+      horizonGeo.dispose();
+      horizonMat.dispose();
+      worldMeshRef.current?.geometry.dispose();
+      worldMaterial.dispose();
+      atlasTexture.dispose();
+      highlightGeo.dispose();
+      highlightMat.dispose();
+      heldRig.dispose();
       renderer.dispose();
       if (renderer.domElement.parentNode === container) {
         container.removeChild(renderer.domElement);
       }
     };
-  }, []);
+  }, [performBlockAction]);
 
-  const holdButton = (field: keyof InputState, pressed: boolean) => {
-    inputRef.current[field] = pressed;
+  const holdInput = (field: keyof InputState, active: boolean) => {
+    inputRef.current[field] = active;
   };
 
   return (
-    <div style={{ position: 'relative', width: '100%', height: '100%' }}>
+    <div style={{ position: 'relative', width: '100%', height: '100%', overflow: 'hidden' }}>
       <div ref={mountRef} style={{ width: '100%', height: '100%' }} />
 
-      {/* Top-left telemetry / title HUD */}
+      {/* Top-left compact HUD */}
       <div
         style={{
           position: 'absolute',
           top: 16,
           left: 16,
-          padding: '10px 14px',
+          padding: '8px 12px',
           borderRadius: 8,
-          background: 'rgba(15, 23, 42, 0.72)',
+          background: 'rgba(15, 23, 42, 0.78)',
           color: '#f8fafc',
           fontSize: 13,
-          lineHeight: 1.5,
-          backdropFilter: 'blur(6px)',
+          lineHeight: 1.45,
           pointerEvents: 'none',
           fontVariantNumeric: 'tabular-nums',
+          border: '1px solid rgba(255,255,255,0.14)',
         }}
       >
-        <div style={{ fontWeight: 700, fontSize: 15, marginBottom: 4 }}>rhino_wii</div>
-        <div>Speed: {(hud.speed * 100).toFixed(0)}</div>
-        <div>
-          Pos: ({hud.x.toFixed(1)}, {hud.z.toFixed(1)}) &middot; Heading: {(((hud.angle % 360) + 360) % 360).toFixed(0)}&deg;
+        <div style={{ fontWeight: 700, fontSize: 14 }}>rhino_wii</div>
+        <div style={{ color: '#cbd5e1', fontSize: 12 }}>
+          XYZ: {hud.x}, {hud.y}, {hud.z}
+          {hud.target ? ` · Target: ${hud.target}` : ''}
         </div>
       </div>
 
-      {/* Top-right Pause button (+ / Esc) */}
+      {/* Top-right Pause Button */}
       <button
         type="button"
         onClick={() =>
@@ -379,121 +768,213 @@ export default function App() {
           right: 16,
           padding: '8px 14px',
           borderRadius: 8,
-          border: '1px solid rgba(255,255,255,0.25)',
-          background: 'rgba(15, 23, 42, 0.75)',
+          border: '1px solid rgba(255,255,255,0.2)',
+          background: 'rgba(15, 23, 42, 0.8)',
           color: '#f8fafc',
           fontSize: 13,
           fontWeight: 600,
           cursor: 'pointer',
-          backdropFilter: 'blur(6px)',
         }}
       >
         {isPaused ? 'Resume (Esc)' : 'Pause (+ / Esc)'}
       </button>
 
-      {/* Bottom controls legend & touch/mouse Wii Remote buttons */}
+      {/* Center Crosshair */}
+      {!isPaused && (
+        <div
+          style={{
+            position: 'absolute',
+            left: '50%',
+            top: '50%',
+            transform: 'translate(-50%, -50%)',
+            pointerEvents: 'none',
+            width: 18,
+            height: 18,
+          }}
+        >
+          <div
+            style={{
+              position: 'absolute',
+              left: 8,
+              top: 0,
+              width: 2,
+              height: 18,
+              background: 'rgba(255, 255, 255, 0.9)',
+              boxShadow: '0 0 2px rgba(0,0,0,0.8)',
+            }}
+          />
+          <div
+            style={{
+              position: 'absolute',
+              left: 0,
+              top: 8,
+              width: 18,
+              height: 2,
+              background: 'rgba(255, 255, 255, 0.9)',
+              boxShadow: '0 0 2px rgba(0,0,0,0.8)',
+            }}
+          />
+        </div>
+      )}
+
+      {/* Collapsible Bottom Hotbar & Touch/Controls Dock */}
       <div
         style={{
           position: 'absolute',
           bottom: 16,
-          left: 16,
-          right: 16,
+          left: '50%',
+          transform: 'translateX(-50%)',
+          maxWidth: 'min(940px, 94vw)',
           display: 'flex',
-          justifyContent: 'space-between',
-          alignItems: 'flex-end',
+          flexDirection: 'column',
+          alignItems: 'center',
+          gap: 8,
           pointerEvents: 'none',
-          gap: 12,
         }}
       >
-        <div
+        <button
+          type="button"
+          onClick={() => setControlsCollapsed((prev) => !prev)}
           style={{
-            padding: '8px 12px',
-            borderRadius: 8,
-            background: 'rgba(15, 23, 42, 0.72)',
+            pointerEvents: 'auto',
+            padding: '4px 12px',
+            borderRadius: 6,
+            border: '1px solid rgba(255,255,255,0.18)',
+            background: 'rgba(15, 23, 42, 0.8)',
             color: '#e2e8f0',
-            fontSize: 12,
-            lineHeight: 1.5,
-            backdropFilter: 'blur(6px)',
+            fontSize: 11,
+            fontWeight: 600,
+            cursor: 'pointer',
           }}
         >
-          <div>
-            <strong>Drive:</strong> W / &uarr; / 2 &nbsp;&middot;&nbsp; <strong>Brake/Rev:</strong> S / &darr; / 1
-          </div>
-          <div>
-            <strong>Steer:</strong> A / D or &larr; / &rarr; &nbsp;&middot;&nbsp; <strong>Pause:</strong> + / P / Esc
-          </div>
+          {controlsCollapsed ? '▴ Show Controls (H)' : '▾ Hide Controls (H)'}
+        </button>
+
+        {/* 7-Slot Block Hotbar */}
+        <div
+          style={{
+            pointerEvents: 'auto',
+            display: 'flex',
+            gap: 6,
+            padding: '8px 10px',
+            borderRadius: 10,
+            background: 'rgba(15, 23, 42, 0.84)',
+            border: '1px solid rgba(255,255,255,0.18)',
+          }}
+        >
+          {HOTBAR_BLOCKS.map((blockId, index) => {
+            const def = BLOCK_DEFS[blockId];
+            const active = selectedBlock === blockId;
+            return (
+              <button
+                key={blockId}
+                type="button"
+                onClick={() => setSelectedBlock(blockId)}
+                title={`${index + 1}: ${def.name}`}
+                style={{
+                  width: 44,
+                  height: 44,
+                  borderRadius: 6,
+                  border: active ? '2px solid #ffffff' : '1px solid rgba(255,255,255,0.2)',
+                  background: active ? 'rgba(255,255,255,0.16)' : 'rgba(255,255,255,0.04)',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  gap: 2,
+                  cursor: 'pointer',
+                  padding: 0,
+                  position: 'relative',
+                }}
+              >
+                <span
+                  style={{
+                    width: 22,
+                    height: 22,
+                    borderRadius: 3,
+                    background: def.swatch,
+                    border: '1px solid rgba(0,0,0,0.45)',
+                    display: 'block',
+                  }}
+                />
+                <span style={{ fontSize: 10, color: '#e2e8f0', fontWeight: 600 }}>
+                  {index + 1}
+                </span>
+              </button>
+            );
+          })}
         </div>
 
-        {/* Touch / Mouse Wii Remote controls */}
-        <div
-          style={{
-            display: 'flex',
-            gap: 12,
-            pointerEvents: 'auto',
-          }}
-        >
-          <div style={{ display: 'flex', gap: 6 }}>
-            <button
-              type="button"
-              onPointerDown={() => holdButton('left', true)}
-              onPointerUp={() => holdButton('left', false)}
-              onPointerLeave={() => holdButton('left', false)}
-              onPointerCancel={() => holdButton('left', false)}
-              style={controlButtonStyle}
-              aria-label="Steer Left"
-            >
-              &larr;
-            </button>
-            <button
-              type="button"
-              onPointerDown={() => holdButton('right', true)}
-              onPointerUp={() => holdButton('right', false)}
-              onPointerLeave={() => holdButton('right', false)}
-              onPointerCancel={() => holdButton('right', false)}
-              style={controlButtonStyle}
-              aria-label="Steer Right"
-            >
-              &rarr;
-            </button>
+        {!controlsCollapsed && (
+          <div
+            style={{
+              pointerEvents: 'auto',
+              display: 'flex',
+              alignItems: 'center',
+              flexWrap: 'wrap',
+              justifyContent: 'center',
+              gap: 12,
+              padding: '8px 14px',
+              borderRadius: 10,
+              background: 'rgba(15, 23, 42, 0.82)',
+              border: '1px solid rgba(255,255,255,0.15)',
+              color: '#e2e8f0',
+              fontSize: 12,
+            }}
+          >
+            <div>
+              <strong>Move:</strong> WASD · <strong>Look:</strong> {isPointerLocked ? 'Mouse (Esc frees)' : 'Drag / Arrows'} ·{' '}
+              <strong>Jump:</strong> Space · <strong>Break / Place:</strong> Left / Right Click (or Q / E) ·{' '}
+              <strong>Blocks:</strong> 1–7
+            </div>
+            <div style={{ display: 'flex', gap: 6 }}>
+              <button
+                type="button"
+                onPointerDown={() => holdInput('forward', true)}
+                onPointerUp={() => holdInput('forward', false)}
+                onPointerLeave={() => holdInput('forward', false)}
+                style={touchBtnStyle}
+              >
+                W
+              </button>
+              <button
+                type="button"
+                onPointerDown={() => holdInput('jump', true)}
+                onPointerUp={() => holdInput('jump', false)}
+                onPointerLeave={() => holdInput('jump', false)}
+                style={touchBtnStyle}
+              >
+                Jump
+              </button>
+              <button
+                type="button"
+                onClick={() => performBlockAction('break')}
+                style={touchBtnStyle}
+              >
+                Break (B)
+              </button>
+              <button
+                type="button"
+                onClick={() => performBlockAction('place')}
+                style={touchBtnStyle}
+              >
+                Place (A)
+              </button>
+            </div>
           </div>
-          <div style={{ display: 'flex', gap: 6 }}>
-            <button
-              type="button"
-              onPointerDown={() => holdButton('brake', true)}
-              onPointerUp={() => holdButton('brake', false)}
-              onPointerLeave={() => holdButton('brake', false)}
-              onPointerCancel={() => holdButton('brake', false)}
-              style={controlButtonStyle}
-              aria-label="Brake or Reverse (Wii Button 1)"
-            >
-              1
-            </button>
-            <button
-              type="button"
-              onPointerDown={() => holdButton('accelerate', true)}
-              onPointerUp={() => holdButton('accelerate', false)}
-              onPointerLeave={() => holdButton('accelerate', false)}
-              onPointerCancel={() => holdButton('accelerate', false)}
-              style={controlButtonStyle}
-              aria-label="Accelerate (Wii Button 2)"
-            >
-              2
-            </button>
-          </div>
-        </div>
+        )}
       </div>
 
-      {/* Pause Menu Overlay matching isPaused & pauseSelection in source/main.cpp */}
+      {/* Pause Menu Overlay */}
       {isPaused && (
         <div
           style={{
             position: 'absolute',
             inset: 0,
-            background: 'rgba(15, 23, 42, 0.55)',
+            background: 'rgba(15, 23, 42, 0.62)',
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'center',
-            backdropFilter: 'blur(4px)',
           }}
         >
           <div
@@ -544,19 +1025,14 @@ export default function App() {
   );
 }
 
-const controlButtonStyle: React.CSSProperties = {
-  width: 44,
-  height: 44,
-  borderRadius: 8,
-  border: '1px solid rgba(255,255,255,0.25)',
-  background: 'rgba(15, 23, 42, 0.78)',
+const touchBtnStyle: React.CSSProperties = {
+  padding: '5px 10px',
+  borderRadius: 6,
+  border: '1px solid rgba(255,255,255,0.22)',
+  background: 'rgba(30, 41, 59, 0.9)',
   color: '#f8fafc',
-  fontSize: 16,
-  fontWeight: 700,
+  fontSize: 12,
+  fontWeight: 600,
   cursor: 'pointer',
-  display: 'flex',
-  alignItems: 'center',
-  justifyContent: 'center',
-  backdropFilter: 'blur(6px)',
   touchAction: 'none',
 };
